@@ -223,64 +223,68 @@ io.on('connection', (socket) => {
          }
       }
 
-      room.isFirstRound = false;
-      room.currentTrick = [];
-      room.leadSuit = null;
-      room.expectedTrickSize = null;
+      // Delay clearing the trick state so the frontend can visibly show the completed trick
+      setTimeout(() => {
+        room.isFirstRound = false;
+        room.currentTrick = [];
+        room.leadSuit = null;
+        room.expectedTrickSize = null;
 
-      // Determine next turn: Winner, or if winner is safe, the next active player
-      // (If it was a hit, winnerId is definitely the one who took the hit, so they must lead next unless they magically have 0 cards (which is impossible because they just picked up!))
-      let nextTurn = winnerId;
-      if (room.safePlayers.includes(winnerId)) {
-        // Find next active player after winner
-        const wIdx = room.players.findIndex(p => p.id === winnerId);
-        for (let i = 1; i < room.players.length; i++) {
-          const idx = (wIdx + i) % room.players.length;
-          const pId = room.players[idx].id;
-          if (!room.safePlayers.includes(pId)) {
-            nextTurn = pId;
-            break;
+        // Determine next turn: Winner, or if winner is safe, the next active player
+        let nextTurn = winnerId;
+        if (room.safePlayers.includes(winnerId)) {
+          // Find next active player after winner
+          const wIdx = room.players.findIndex(p => p.id === winnerId);
+          for (let i = 1; i < room.players.length; i++) {
+            const idx = (wIdx + i) % room.players.length;
+            const pId = room.players[idx].id;
+            if (!room.safePlayers.includes(pId)) {
+              nextTurn = pId;
+              break;
+            }
           }
         }
-      }
-      room.currentTurnId = nextTurn;
+        room.currentTurnId = nextTurn;
 
-      // Check for Donkey (only 1 player not safe)
-      if (room.players.length - room.safePlayers.length <= 1) {
-        const donkeyPlayer = room.players.find(p => !room.safePlayers.includes(p.id));
-        if (donkeyPlayer) {
-          room.state = 'finished';
-          
-          if (!room.penalties) room.penalties = {};
-          
-          // Clear penalties for safe players
-          room.safePlayers.forEach(pid => {
-             delete room.penalties[pid];
-          });
-          
-          // Determine the next purely in-memory penalty for the donkey (so local games work without DB)
-          let currentPenaltyLevel = 0;
-          if (room.penalties[donkeyPlayer.id]) {
-             currentPenaltyLevel = room.penalties[donkeyPlayer.id].length;
+        // Check for Donkey (only 1 player not safe)
+        if (room.players.length - room.safePlayers.length <= 1) {
+          const donkeyPlayer = room.players.find(p => !room.safePlayers.includes(p.id));
+          if (donkeyPlayer) {
+            room.state = 'finished';
+            
+            if (!room.penalties) room.penalties = {};
+            
+            // Clear penalties for safe players
+            room.safePlayers.forEach(pid => {
+               delete room.penalties[pid];
+            });
+            
+            // Determine the next purely in-memory penalty for the donkey (so local games work without DB)
+            let currentPenaltyLevel = 0;
+            if (room.penalties[donkeyPlayer.id]) {
+               currentPenaltyLevel = room.penalties[donkeyPlayer.id].length;
+            }
+            
+            const nextLevel = Math.min(currentPenaltyLevel, PENALTY_SEQUENCE.length - 1);
+            room.penalties[donkeyPlayer.id] = PENALTY_SEQUENCE[nextLevel];
+
+            io.to(roomId).emit('game_over', { 
+              donkeyId: donkeyPlayer.id, 
+              safePlayers: room.safePlayers 
+            });
+            
+            // Attempt to record to Supabase DB if configured
+            recordMatchResult(roomId, donkeyPlayer.id, room.safePlayers).catch(e => console.error("DB Error:", e));
           }
-          
-          const nextLevel = Math.min(currentPenaltyLevel, PENALTY_SEQUENCE.length - 1);
-          room.penalties[donkeyPlayer.id] = PENALTY_SEQUENCE[nextLevel];
-
-          io.to(roomId).emit('game_over', { 
-            donkeyId: donkeyPlayer.id, 
-            safePlayers: room.safePlayers 
-          });
-          
-          // Attempt to record to Supabase DB if configured
-          recordMatchResult(roomId, donkeyPlayer.id, room.safePlayers).catch(e => console.error("DB Error:", e));
-        }
-      } else {
-        setTimeout(() => {
-          io.to(roomId).emit('room_update', getPublicRoomState(room));
-        }, 1500); // 1.5s delay to show trick completion
-      }
+        } 
+        
+        io.to(roomId).emit('room_update', getPublicRoomState(room));
+      }, 2000); // 2 second delay to show the completed trick
       
+      // Temporarily mark the turn as null to prevent anyone playing while the trick animation finishes
+      room.currentTurnId = null;
+      io.to(roomId).emit('room_update', getPublicRoomState(room));
+
     } else {
       // Move to next active player
       const currentIdx = room.players.findIndex(p => p.id === playerId);
@@ -297,6 +301,9 @@ io.on('connection', (socket) => {
         }
       }
       room.currentTurnId = nextTurn;
+      
+      // Broadcast public state for non-completed tricks immediately
+      io.to(roomId).emit('room_update', getPublicRoomState(room));
     }
 
     // Send updated hand to the player who played
